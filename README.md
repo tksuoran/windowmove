@@ -1,6 +1,6 @@
 # windowmove
 
-Utility for moving windows by moving mouse while holding capslock key. Runs on Windows and macOS.
+Utility for moving windows by moving mouse while holding capslock key. Runs on Windows, macOS and Linux (GNOME on Wayland).
 
 ## Windows
 
@@ -97,3 +97,67 @@ Tested with Parsec. Other remote desktop software which forwards the capslock st
 - WindowMove cannot move windows of apps running as root, fullscreen windows, or some system UI.
 
 - Built-in Apple keyboards delay capslock key activation slightly (to avoid accidental presses), so a very quick capslock tap and mouse move may not start a drag.
+
+## Linux
+
+The Linux version is a GNOME Shell extension in `linux/`, tested on Ubuntu 26.04 LTS with GNOME Shell 50 on Wayland.
+
+It is an extension rather than an executable because Wayland does not let a separate process do the job: key events only reach the focused application, and no protocol lets a program move another program's window. Both halves have to run inside the compositor.
+
+### Installing
+
+- Copy the extension into place. The extension has to end up in a directory named after its uuid, so create the target directory first; without it `cp` copies the files loose into `extensions/` and GNOME Shell does not find them:
+
+  ```
+  mkdir -p ~/.local/share/gnome-shell/extensions
+  cp -r linux/windowmove@tksuoran.github.com ~/.local/share/gnome-shell/extensions/
+  ```
+
+- Log out and log back in. GNOME Shell only looks for extensions when it starts, and under Wayland the shell cannot be restarted without ending the session.
+
+- Enable it:
+
+  ```
+  gnome-extensions enable windowmove@tksuoran.github.com
+  ```
+
+- There is nothing to grant and nothing to add to startup: once enabled, the extension is loaded with every session until you disable it.
+
+- To remove it, run `gnome-extensions disable windowmove@tksuoran.github.com` and delete the directory.
+
+### Running
+
+- Hold capslock and move the mouse. The window under the cursor follows the mouse and is raised to the front. A maximized or tiled window drops out of that state on the first movement, the same as dragging its title bar does.
+
+- Capslock no longer toggles the lock while the extension is enabled. The key press does toggle it inside the compositor, and the extension toggles it back when the drag ends.
+
+### Without installing anything
+
+GNOME can already move a window with the mouse without holding a mouse button, with different ergonomics: the built-in "Move window" keybinding, `Alt`+`F7`, starts a move on the *focused* window, the mouse then moves it, and a click or `Enter` drops it (`Escape` cancels). That is the same tap-to-start, tap-to-stop gesture the macOS version uses over remote desktop, rather than the hold gesture.
+
+- To put it on capslock: `gsettings set org.gnome.desktop.wm.keybindings begin-move "['Caps_Lock']"`
+
+- To undo that: `gsettings reset org.gnome.desktop.wm.keybindings begin-move`
+
+This acts on the focused window rather than the window under the cursor, and leaves capslock toggling the lock state.
+
+### Troubleshooting
+
+- If `gnome-extensions enable` reports that the extension does not exist, check that `ls ~/.local/share/gnome-shell/extensions/` lists a `windowmove@tksuoran.github.com` directory rather than the extension's files, and that you have logged out and back in since copying it there.
+
+- Check that the extension is loaded and see anything it logged:
+
+  ```
+  gnome-extensions info windowmove@tksuoran.github.com
+  journalctl --user -b -o cat /usr/bin/gnome-shell | grep WindowMove
+  ```
+
+- A new GNOME release disables the extension, because `metadata.json` lists the GNOME Shell versions it has been tested against. Add the new version there, log out and back in, and enable it again.
+
+- See `linux/README.md` for remapping capslock below the compositor, which avoids toggling the lock state at all, and for the self test.
+
+### Limitations
+
+- A window which inhibits keyboard shortcuts (virtual machine viewers and remote desktop clients do this) takes capslock for itself, and the gesture does nothing over that window. Mutter only exempts keybindings which the compositor itself declares non-maskable, which an extension cannot do, so this one needs a patched Mutter.
+
+- WindowMove does not move fullscreen windows.

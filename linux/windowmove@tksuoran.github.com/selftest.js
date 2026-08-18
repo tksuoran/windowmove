@@ -1,0 +1,113 @@
+// Automated check of the whole gesture, for development only. It is loaded
+// just when WINDOWMOVE_SELFTEST=1 is set in the environment of the shell, and
+// is meant to be run against a throwaway compositor rather than a real
+// session, see linux/README.md:
+//
+//   gnome-shell --headless --virtual-monitor 1280x800 --wayland
+//
+// It drives itself with virtual input devices and terminates the shell when
+// done, so the whole run is unattended. This is the counterpart of the
+// development logging build on macOS: never enabled for daily use.
+
+import Clutter from 'gi://Clutter';
+import GLib from 'gi://GLib';
+import Meta from 'gi://Meta';
+
+const TEST_APP = 'gnome-calculator';
+
+function log_line(message) {
+    console.log(`WINDOWMOVE-TEST ${message}`);
+}
+
+export function run(extension) {
+    const seat = Clutter.get_default_backend().get_default_seat();
+    const keyboard = seat.create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
+    const pointer = seat.create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE);
+    const keymap = seat.get_keymap();
+
+    const now = () => GLib.get_monotonic_time();
+    const capslock = state =>
+        keyboard.notify_keyval(now(), Clutter.KEY_Caps_Lock, state);
+    const testWindow = () =>
+        global.display.list_all_windows().find(window => window.allows_move());
+
+    let expected = null;
+
+    const steps = [
+        [1000, () => {
+            log_line(`grabbed accelerator, action=${extension._action}`);
+            GLib.spawn_command_line_async(GLib.getenv('WINDOWMOVE_TEST_APP') ?? TEST_APP);
+        }],
+        [6000, () => {
+            const window = testWindow();
+            const rect = window.get_frame_rect();
+            log_line(`window "${window.get_title()}" at ${rect.x},${rect.y} ${rect.width}x${rect.height}`);
+            pointer.notify_absolute_motion(now(),
+                rect.x + Math.floor(rect.width / 2),
+                rect.y + Math.floor(rect.height / 2));
+            expected = [rect.x + 150, rect.y + 100];
+        }],
+        [6600, () => {
+            log_line(`caps lock before press: ${keymap.get_caps_lock_state()}`);
+            capslock(Clutter.KeyState.PRESSED);
+        }],
+        [7200, () => {
+            log_line(`dragging=${extension._window !== null}`);
+            const [x, y] = global.get_pointer();
+            pointer.notify_absolute_motion(now(), x + 150, y + 100);
+        }],
+        [7900, () => {
+            const rect = testWindow().get_frame_rect();
+            const ok = rect.x === expected[0] && rect.y === expected[1];
+            log_line(`moved to ${rect.x},${rect.y}, expected ${expected[0]},${expected[1]}: ${ok ? 'PASS' : 'FAIL'}`);
+            capslock(Clutter.KeyState.RELEASED);
+        }],
+        [8600, () => {
+            const restored = keymap.get_caps_lock_state() === false;
+            log_line(`dragging=${extension._window !== null}, caps lock restored: ${restored ? 'PASS' : 'FAIL'}`);
+        }],
+        // A maximized window has to be dropped out of that state first,
+        // otherwise Mutter's constraints pin it in place.
+        [9200, () => {
+            const window = testWindow();
+            window.maximize(Meta.MaximizeFlags.BOTH);
+            log_line('maximized the test window');
+        }],
+        [9800, () => {
+            const rect = testWindow().get_frame_rect();
+            pointer.notify_absolute_motion(now(), rect.x + 200, rect.y + 100);
+            capslock(Clutter.KeyState.PRESSED);
+        }],
+        [10400, () => {
+            const [x, y] = global.get_pointer();
+            pointer.notify_absolute_motion(now(), x + 120, y + 60);
+        }],
+        [11000, () => {
+            const [x, y] = global.get_pointer();
+            pointer.notify_absolute_motion(now(), x + 40, y + 20);
+        }],
+        [11600, () => {
+            const window = testWindow();
+            const maximized = window.maximized_horizontally || window.maximized_vertically;
+            const rect = window.get_frame_rect();
+            log_line(`maximized drag: still maximized=${maximized} frame=${rect.x},${rect.y}: ${maximized ? 'FAIL' : 'PASS'}`);
+            capslock(Clutter.KeyState.RELEASED);
+        }],
+        [12400, () => {
+            log_line(`final caps lock state: ${keymap.get_caps_lock_state()}`);
+            log_line('DONE');
+            global.context.terminate();
+        }],
+    ];
+
+    for (const [delay, callback] of steps) {
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
+            try {
+                callback();
+            } catch (error) {
+                log_line(`step failed: ${error}`);
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+}
