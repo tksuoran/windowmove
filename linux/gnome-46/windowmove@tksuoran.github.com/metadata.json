@@ -1,0 +1,8 @@
+{
+  "uuid": "windowmove@tksuoran.github.com",
+  "name": "WindowMove",
+  "description": "Hold capslock and move the mouse to drag the window under the cursor.",
+  "shell-version": ["46"],
+  "url": "https://github.com/tksuoran/windowmove",
+  "version": 1
+}

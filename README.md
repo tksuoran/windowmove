@@ -100,18 +100,27 @@ Tested with Parsec. Other remote desktop software which forwards the capslock st
 
 ## Linux
 
-The Linux version is a GNOME Shell extension in `linux/`, tested on Ubuntu 26.04 LTS with GNOME Shell 50 on Wayland.
+The Linux version is a GNOME Shell extension in `linux/`. There is one copy per supported GNOME Shell release, because the keybinding API it depends on changed in between:
+
+| Directory        | GNOME Shell | Tested on                                  |
+| ---------------- | ----------- | ------------------------------------------ |
+| `linux/gnome-50` | 50          | Ubuntu 26.04 LTS, Wayland                  |
+| `linux/gnome-46` | 46          | Ubuntu 24.04 LTS, Wayland and X11          |
+
+Check your version with `gnome-shell --version` and use the matching directory. Both copies have the same uuid, so install only one of them.
 
 It is an extension rather than an executable because Wayland does not let a separate process do the job: key events only reach the focused application, and no protocol lets a program move another program's window. Both halves have to run inside the compositor.
 
 ### Installing
 
-- Copy the extension into place. The extension has to end up in a directory named after its uuid, so create the target directory first; without it `cp` copies the files loose into `extensions/` and GNOME Shell does not find them:
+- Copy the extension for your GNOME Shell version into place. The extension has to end up in a directory named after its uuid, so create the target directory first; without it `cp` copies the files loose into `extensions/` and GNOME Shell does not find them. For GNOME Shell 50 (Ubuntu 26.04):
 
   ```
   mkdir -p ~/.local/share/gnome-shell/extensions
-  cp -r linux/windowmove@tksuoran.github.com ~/.local/share/gnome-shell/extensions/
+  cp -r linux/gnome-50/windowmove@tksuoran.github.com ~/.local/share/gnome-shell/extensions/
   ```
+
+  For GNOME Shell 46 (Ubuntu 24.04), use `linux/gnome-46/windowmove@tksuoran.github.com` instead.
 
 - Log out and log back in. GNOME Shell only looks for extensions when it starts, and under Wayland the shell cannot be restarted without ending the session.
 
@@ -152,7 +161,7 @@ This acts on the focused window rather than the window under the cursor, and lea
   journalctl --user -b -o cat /usr/bin/gnome-shell | grep WindowMove
   ```
 
-- A new GNOME release disables the extension, because `metadata.json` lists the GNOME Shell versions it has been tested against. Add the new version there, log out and back in, and enable it again.
+- A new GNOME release disables the extension, because `metadata.json` lists the GNOME Shell versions it has been tested against. Add the new version there, log out and back in, and enable it again. After upgrading Ubuntu from 24.04 to 26.04, replace the installed `gnome-46` copy with the `gnome-50` one instead.
 
 - See `linux/README.md` for remapping capslock below the compositor, which avoids toggling the lock state at all, and for the self test.
 

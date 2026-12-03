@@ -1,4 +1,4 @@
-# WindowMove for GNOME Shell (Wayland)
+# WindowMove for GNOME Shell
 
 Hold down the capslock key and move the mouse to drag the window under the
 cursor. This is the Linux port of the Windows version in `main.cpp` and the
@@ -9,7 +9,25 @@ separate process can do the job: key events only reach the focused client, and
 no protocol lets a client move another client's window. Both halves have to run
 inside the compositor.
 
-Tested on Ubuntu 26.04 LTS, GNOME Shell 50.
+## Versions
+
+There is one self-contained copy of the extension per supported GNOME Shell
+release. Both have the same uuid; install the one matching
+`gnome-shell --version`.
+
+- `gnome-50/`: GNOME Shell 50. Tested on Ubuntu 26.04 LTS, Wayland.
+- `gnome-46/`: GNOME Shell 46. Tested on Ubuntu 24.04 LTS, Wayland and X11.
+
+They differ in how the capslock release is observed. Mutter 50 reports it
+through `MetaDisplay::accelerator-deactivated` when the accelerator is grabbed
+with `TRIGGER_RELEASE`. Mutter 46 has neither, so the GNOME 46 copy takes a
+modal grab with `Main.pushModal()` for the duration of the drag and receives
+the release as an ordinary key event. It also looks the cursor tracker up with
+`Meta.CursorTracker.get_for_display()`, as `MetaBackend.get_cursor_tracker()`
+does not exist yet in 46. The comment at the top of each `extension.js` lists
+the details.
+
+A fix that applies to both has to be made in both copies.
 
 ## Installing
 
@@ -17,8 +35,11 @@ Tested on Ubuntu 26.04 LTS, GNOME Shell 50.
 
   ```
   mkdir -p ~/.local/share/gnome-shell/extensions
-  cp -r linux/windowmove@tksuoran.github.com ~/.local/share/gnome-shell/extensions/
+  cp -r linux/gnome-50/windowmove@tksuoran.github.com ~/.local/share/gnome-shell/extensions/
   ```
+
+  On GNOME Shell 46 (Ubuntu 24.04), copy `linux/gnome-46/windowmove@tksuoran.github.com`
+  instead.
 
   The `mkdir` matters: the extension has to end up in
   `~/.local/share/gnome-shell/extensions/windowmove@tksuoran.github.com/`, and if
@@ -115,7 +136,11 @@ no longer resolve it.
 - Fullscreen windows are not moved.
 
 - `metadata.json` pins the GNOME Shell version. A new GNOME release needs the
-  version bumped there and a re-test.
+  version bumped there and a re-test, or a new `gnome-NN/` copy if the API
+  changed.
+
+- On GNOME 46 a drag does not start while another modal grab is active, for
+  example while a shell menu is open, because the release could not be seen.
 
 ## Development
 
@@ -123,7 +148,8 @@ no longer resolve it.
 results. Run it against a throwaway compositor, never a real session:
 
 ```
-XDG_DATA_HOME=$PWD/test-home dbus-run-session -- bash -c '
+XDG_DATA_HOME=$PWD/test-home XDG_CONFIG_HOME=$PWD/test-home/config \
+  dbus-run-session -- bash -c '
   gsettings set org.gnome.shell enabled-extensions "[\"windowmove@tksuoran.github.com\"]"
   WINDOWMOVE_SELFTEST=1 gnome-shell --headless --virtual-monitor 1280x800 --wayland
 '
@@ -131,3 +157,38 @@ XDG_DATA_HOME=$PWD/test-home dbus-run-session -- bash -c '
 
 with the extension copied into `$XDG_DATA_HOME/gnome-shell/extensions/`. It logs
 `WINDOWMOVE-TEST ... PASS` lines and terminates the shell when done.
+
+`XDG_CONFIG_HOME` is not optional. The settings live in dconf under
+`~/.config/dconf/user`, not under `XDG_DATA_HOME`, and `dbus-run-session` only
+gives the test its own D-Bus, not its own settings. Without it, the test's
+dconf-service writes `enabled-extensions` and `disabled-extensions` straight
+into the real session's database. The running session does not notice, but the
+values take effect at the next login. If that has happened, write and then
+reset the keys from the real session, so that its dconf-service rewrites the
+file:
+
+```
+dconf write /org/gnome/shell/disabled-extensions "@as []"
+dconf reset /org/gnome/shell/disabled-extensions
+```
+
+and the same for `enabled-extensions`.
+
+On Ubuntu 24.04 (GNOME 46), two extra things matter:
+
+- Ubuntu's own extensions (desktop icons, dock, tiling) load in the test shell
+  too, and the desktop icons window would be picked as the test window.
+  Disable them before starting the shell:
+
+  ```
+  gsettings set org.gnome.shell disabled-extensions "[\"ding@rastersoft.com\", \"ubuntu-dock@ubuntu.com\", \"ubuntu-appindicators@ubuntu.com\", \"tiling-assistant@ubuntu.com\"]"
+  ```
+
+- The test application takes about 30 seconds to map its window in a bare
+  `dbus-run-session`, waiting on D-Bus services that never start there. The
+  GNOME 46 self test waits for the window instead of using a fixed delay.
+
+The X11 code path can be tested in a nested X server. Start one with
+`Xephyr :7 -screen 1280x800 -ac -nolisten tcp &`, run the commands above with
+the `gnome-shell` line replaced by
+`DISPLAY=:7 WINDOWMOVE_SELFTEST=1 gnome-shell --x11`, and stop Xephyr afterwards.
