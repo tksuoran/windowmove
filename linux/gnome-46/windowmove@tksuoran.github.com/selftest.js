@@ -121,6 +121,33 @@ export function run(extension) {
         [8400, () => {
             const off = keymap.get_caps_lock_state() === false;
             log_line(`caps lock recovered: ${off ? 'PASS' : 'FAIL'}`);
+            // Close the window in the middle of a drag, the way an application
+            // that exits or crashes does. Moving a window Mutter has already
+            // unmanaged aborts the shell, so the drag has to end with it.
+            const rect = testWindow().get_frame_rect();
+            pointer.notify_absolute_motion(now(),
+                rect.x + Math.floor(rect.width / 2),
+                rect.y + Math.floor(rect.height / 2));
+            capslock(Clutter.KeyState.PRESSED);
+        }],
+        [9000, () => {
+            log_line(`dragging before close=${extension._window !== null}`);
+            testWindow().delete(global.get_current_time());
+        }],
+        [10000, () => {
+            const [x, y] = global.get_pointer();
+            pointer.notify_absolute_motion(now(), x + 50, y + 30);
+        }],
+        [10600, () => {
+            const [x, y] = global.get_pointer();
+            pointer.notify_absolute_motion(now(), x + 50, y + 30);
+        }],
+        [11200, () => {
+            const ended = extension._window === null;
+            log_line(`shell survived window closing mid-drag, drag ended: ${ended ? 'PASS' : 'FAIL'}`);
+            capslock(Clutter.KeyState.RELEASED);
+        }],
+        [11800, () => {
             log_line('DONE');
             global.context.terminate();
         }],

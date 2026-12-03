@@ -75,6 +75,7 @@ const DRAGGABLE_WINDOW_TYPES = [
 export default class WindowMoveExtension extends Extension {
     enable() {
         this._window = null;
+        this._unmanagingId = 0;
         this._motionId = 0;
         this._held = false;
         this._checkId = 0;
@@ -231,6 +232,10 @@ export default class WindowMoveExtension extends Extension {
             return;
 
         this._window = window;
+        // The window can go away in the middle of a drag, for example when its
+        // application exits. Mutter aborts the whole shell if a window is moved
+        // after that, so the drag has to end before the window is unmanaged.
+        this._unmanagingId = window.connect('unmanaging', () => this._endDrag());
         this._anchor(x, y);
         window.raise();
 
@@ -271,6 +276,10 @@ export default class WindowMoveExtension extends Extension {
         if (this._motionId) {
             this._cursorTracker.disconnect(this._motionId);
             this._motionId = 0;
+        }
+        if (this._unmanagingId) {
+            this._window.disconnect(this._unmanagingId);
+            this._unmanagingId = 0;
         }
         this._window = null;
     }
