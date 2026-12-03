@@ -26,22 +26,31 @@
 //    when the pointer moves.
 //  - meta_window_move_frame() to move the window, the equivalent of
 //    SetWindowPos() and the Accessibility API in the other two ports.
-//  - A virtual keyboard device to undo the capslock state being toggled when
-//    the key was used to drag a window. The compositor updates the xkb state
-//    before keybindings run, so the lock cannot be suppressed, only reverted.
-//    This is the equivalent of the synthesized capslock key events in the
-//    Windows version, and it needs the same "ignore what we just injected"
-//    filtering that dwExtraInfo does there.
+//  - A virtual keyboard device to turn the capslock lock back off. The
+//    compositor updates the xkb state before keybindings run, so the lock
+//    cannot be suppressed, only reverted. This is the equivalent of the
+//    synthesized capslock key events in the Windows version.
+//
+// Reverting the lock is done against an absolute target rather than by
+// toggling it once per drag. After every capslock release the extension reads
+// the actual lock state from the keymap, and only if the lock is on does it
+// send a capslock keystroke, then checks again and retries a few times. An
+// earlier version toggled blindly whenever the mouse had moved, and counted
+// its own keystrokes to filter them out. A single missed or miscounted event
+// left the lock inverted, and since every later drag toggled it again, no
+// amount of pressing capslock would bring it back. Now any capslock press
+// returns the lock to off. The cost is that capslock never works as a lock
+// key while the extension is enabled, not even on a plain tap.
 //
 // Differences from the GNOME 50 version:
 //  - Mutter 46 has neither MetaDisplay::accelerator-deactivated nor
 //    META_KEY_BINDING_TRIGGER_RELEASE, so the accelerator only reports the
-//    press. While a drag is in progress the extension holds a modal grab with
+//    press. While capslock is held the extension holds a modal grab with
 //    Main.pushModal() on an invisible actor, which then receives the capslock
 //    release as an ordinary key-release-event. The grab also keeps the release
-//    from reaching the focused application.
-//  - Synthesized capslock keystrokes come back through the accelerator only
-//    once, for the press.
+//    from reaching the focused application. It is taken on every press, even
+//    with no window under the cursor, because the lock can only be turned off
+//    once the key is up: Mutter ignores a press of a key that is already down.
 //  - MetaBackend has no get_cursor_tracker() yet; the tracker is looked up
 //    with meta_cursor_tracker_get_for_display().
 //
@@ -59,6 +68,16 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const ACCELERATOR = 'Caps_Lock';
 
+// After capslock is released, wait this long before reading the lock state, so
+// that the keymap has caught up (on X11 it is updated by a separate XKB event).
+const CHECK_DELAY_MS = 50;
+// After sending our own capslock keystroke, wait this long before checking
+// that it took effect. Accelerator events in this window are our own.
+const VERIFY_DELAY_MS = 250;
+// Give up after this many keystrokes that did not turn the lock off. The next
+// capslock press tries again.
+const MAX_ATTEMPTS = 8;
+
 // Window types worth dragging. Dragging the desktop, panels or docks is not
 // useful, and Mutter would refuse most of it anyway.
 const DRAGGABLE_WINDOW_TYPES = [
@@ -74,10 +93,12 @@ export default class WindowMoveExtension extends Extension {
         this._grab = null;
         this._grabActor = null;
         this._motionId = 0;
-        this._moved = false;
-        // Number of accelerator events still expected from our own synthesized
-        // capslock keystrokes, which arrive through the same binding.
-        this._syntheticPending = 0;
+        this._checkId = 0;
+        this._attempts = 0;
+        // True while our own capslock keystroke may still come back through the
+        // accelerator.
+        this._correcting = false;
+        this._keymap = Clutter.get_default_backend().get_default_seat().get_keymap();
 
         this._action = global.display.grab_accelerator(ACCELERATOR,
             Meta.KeyBindingFlags.IGNORE_AUTOREPEAT);
@@ -95,9 +116,7 @@ export default class WindowMoveExtension extends Extension {
             (display, action) => {
                 if (action !== this._action)
                     return;
-                if (this._consumeSynthetic())
-                    return;
-                this._beginDrag();
+                this._onPress();
             });
 
         if (GLib.getenv('WINDOWMOVE_SELFTEST') === '1') {
@@ -109,6 +128,9 @@ export default class WindowMoveExtension extends Extension {
 
     disable() {
         this._endDrag();
+        this._releaseKeyboard();
+        this._cancelCheck();
+        this._correcting = false;
         if (this._activatedId)
             global.display.disconnect(this._activatedId);
         if (this._action)
@@ -118,11 +140,64 @@ export default class WindowMoveExtension extends Extension {
         this._virtualKeyboard = null;
     }
 
-    _consumeSynthetic() {
-        if (this._syntheticPending === 0)
-            return false;
-        this._syntheticPending--;
-        return true;
+    // Capslock was pressed. Hold a modal grab until it is released, whether or
+    // not there is a window to drag, so that the release is always seen.
+    _onPress() {
+        if (this._correcting || this._grab)
+            return;
+        this._cancelCheck();
+        if (!this._grabKeyboard()) {
+            // The release cannot be seen. Check anyway, the retries cover a
+            // short hold.
+            this._attempts = 0;
+            this._scheduleCheck(CHECK_DELAY_MS);
+            return;
+        }
+        this._beginDrag();
+    }
+
+    // Capslock was released: end the drag, if any, and put the lock back.
+    _onRelease() {
+        this._endDrag();
+        this._releaseKeyboard();
+        this._attempts = 0;
+        this._scheduleCheck(CHECK_DELAY_MS);
+    }
+
+    _scheduleCheck(delay) {
+        this._cancelCheck();
+        this._checkId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
+            this._checkId = 0;
+            this._checkCapsLock();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _cancelCheck() {
+        if (this._checkId) {
+            GLib.source_remove(this._checkId);
+            this._checkId = 0;
+        }
+    }
+
+    // Turn the capslock lock off if it is on, and come back to verify.
+    _checkCapsLock() {
+        this._correcting = false;
+        if (this._grab)
+            return; // Capslock is held again; checked when it is released.
+        if (!this._keymap.get_caps_lock_state()) {
+            this._attempts = 0;
+            return;
+        }
+        if (this._attempts >= MAX_ATTEMPTS) {
+            console.warn('WindowMove: could not turn capslock off, trying again at the next press');
+            this._attempts = 0;
+            return;
+        }
+        this._attempts++;
+        this._correcting = true;
+        this._sendCapsLock();
+        this._scheduleCheck(VERIFY_DELAY_MS);
     }
 
     // Top level window under the given position, topmost first. The Windows
@@ -151,9 +226,9 @@ export default class WindowMoveExtension extends Extension {
         return null;
     }
 
-    // Capslock was pressed: (try to) start a new drag on the window under the
-    // cursor, and bring it to the front. Raising is optional but I find it
-    // useful, same as in the other two ports.
+    // Start a new drag on the window under the cursor, if there is one, and
+    // bring it to the front. Raising is optional but I find it useful, same as
+    // in the other two ports.
     _beginDrag() {
         if (this._window)
             return;
@@ -166,11 +241,7 @@ export default class WindowMoveExtension extends Extension {
         if (!window.allows_move() || window.is_fullscreen())
             return;
 
-        if (!this._grabKeyboard())
-            return;
-
         this._window = window;
-        this._moved = false;
         this._anchor(x, y);
         window.raise();
 
@@ -182,13 +253,13 @@ export default class WindowMoveExtension extends Extension {
     // Take a modal grab so that the capslock release, which the accelerator
     // does not report on GNOME 46, arrives at our own actor. The grab can fail,
     // for example when another modal grab is already active; then there is no
-    // way to see the release, and the drag is not started.
+    // way to see the release, and no drag is started.
     _grabKeyboard() {
         this._grabActor = new St.Widget({reactive: true, can_focus: true});
         Main.uiGroup.add_child(this._grabActor);
         this._grabActor.connect('key-release-event', (actor, event) => {
             if (event.get_key_symbol() === Clutter.KEY_Caps_Lock)
-                this._endDrag();
+                this._onRelease();
             return Clutter.EVENT_STOP;
         });
         this._grab = Main.pushModal(this._grabActor);
@@ -233,36 +304,23 @@ export default class WindowMoveExtension extends Extension {
             return;
         }
 
-        this._moved = true;
         this._window.move_frame(true,
             this._startFrame[0] + (x - this._startPointer[0]),
             this._startFrame[1] + (y - this._startPointer[1]));
     }
 
-    // Capslock was released: end the drag.
     _endDrag() {
         if (this._motionId) {
             this._cursorTracker.disconnect(this._motionId);
             this._motionId = 0;
         }
-        this._releaseKeyboard();
         this._window = null;
-        if (this._moved) {
-            // Capslock was pressed and released, and the mouse was moved, so
-            // the window drag function was used. In this case we want to undo
-            // capslock state being toggled.
-            this._moved = false;
-            this._undoCapsLockToggle();
-        }
     }
 
-    _undoCapsLockToggle() {
+    _sendCapsLock() {
         const seat = Clutter.get_default_backend().get_default_seat();
         this._virtualKeyboard ??=
             seat.create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
-        // The press comes back through our own accelerator; skip it. The
-        // release is not reported on GNOME 46.
-        this._syntheticPending = 1;
         const time = GLib.get_monotonic_time();
         this._virtualKeyboard.notify_keyval(time, Clutter.KEY_Caps_Lock, Clutter.KeyState.PRESSED);
         this._virtualKeyboard.notify_keyval(time, Clutter.KEY_Caps_Lock, Clutter.KeyState.RELEASED);

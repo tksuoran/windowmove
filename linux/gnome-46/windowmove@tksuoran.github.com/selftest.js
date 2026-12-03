@@ -96,7 +96,31 @@ export function run(extension) {
             capslock(Clutter.KeyState.RELEASED);
         }],
         [6400, () => {
-            log_line(`final caps lock state: ${keymap.get_caps_lock_state()}`);
+            const off = keymap.get_caps_lock_state() === false;
+            log_line(`caps lock off after maximized drag: ${off ? 'PASS' : 'FAIL'}`);
+            // A plain tap, no movement, must not leave the lock on either.
+            capslock(Clutter.KeyState.PRESSED);
+            capslock(Clutter.KeyState.RELEASED);
+        }],
+        // Get the lock stuck on behind the extension's back, the way a missed
+        // event used to, by making it treat a tap as its own keystroke.
+        [7000, () => {
+            const off = keymap.get_caps_lock_state() === false;
+            log_line(`caps lock off after tap: ${off ? 'PASS' : 'FAIL'}`);
+            extension._correcting = true;
+            capslock(Clutter.KeyState.PRESSED);
+            capslock(Clutter.KeyState.RELEASED);
+        }],
+        [7600, () => {
+            log_line(`caps lock stuck on: ${keymap.get_caps_lock_state()}`);
+            extension._correcting = false;
+            // Any capslock press must bring it back.
+            capslock(Clutter.KeyState.PRESSED);
+            capslock(Clutter.KeyState.RELEASED);
+        }],
+        [8400, () => {
+            const off = keymap.get_caps_lock_state() === false;
+            log_line(`caps lock recovered: ${off ? 'PASS' : 'FAIL'}`);
             log_line('DONE');
             global.context.terminate();
         }],

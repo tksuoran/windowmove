@@ -77,8 +77,12 @@ follows the mouse and is raised to the front. A maximized or tiled window drops
 out of that state on the first movement, the same as dragging its title bar.
 
 Capslock is swallowed while the extension is enabled, so it no longer toggles
-the lock: the key press does toggle it inside the compositor, and the extension
-toggles it back when the drag ends.
+the lock, not even on a plain tap without a drag: the key press does toggle it
+inside the compositor, and after every release the extension reads the lock
+state and, if the lock is on, sends a capslock keystroke to turn it off,
+verifying and retrying a few times. Because the target is "off" rather than
+"undo one toggle", a lock left on by anything else, such as a press that went
+to a window inhibiting shortcuts, is cleared by the next capslock press.
 
 ## Without installing anything
 
@@ -141,6 +145,8 @@ no longer resolve it.
 
 - On GNOME 46 a drag does not start while another modal grab is active, for
   example while a shell menu is open, because the release could not be seen.
+  The lock is still turned off, unless capslock is held longer than the two
+  seconds of retries; then the next capslock press turns it off.
 
 ## Development
 

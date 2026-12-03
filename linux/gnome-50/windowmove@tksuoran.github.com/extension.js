@@ -24,12 +24,21 @@
 //    when the pointer moves.
 //  - meta_window_move_frame() to move the window, the equivalent of
 //    SetWindowPos() and the Accessibility API in the other two ports.
-//  - A virtual keyboard device to undo the capslock state being toggled when
-//    the key was used to drag a window. The compositor updates the xkb state
-//    before keybindings run, so the lock cannot be suppressed, only reverted.
-//    This is the equivalent of the synthesized capslock key events in the
-//    Windows version, and it needs the same "ignore what we just injected"
-//    filtering that dwExtraInfo does there.
+//  - A virtual keyboard device to turn the capslock lock back off. The
+//    compositor updates the xkb state before keybindings run, so the lock
+//    cannot be suppressed, only reverted. This is the equivalent of the
+//    synthesized capslock key events in the Windows version.
+//
+// Reverting the lock is done against an absolute target rather than by
+// toggling it once per drag. After every capslock release the extension reads
+// the actual lock state from the keymap, and only if the lock is on does it
+// send a capslock keystroke, then checks again and retries a few times. An
+// earlier version toggled blindly whenever the mouse had moved, and counted
+// its own keystrokes to filter them out. A single missed or miscounted event
+// left the lock inverted, and since every later drag toggled it again, no
+// amount of pressing capslock would bring it back. Now any capslock press
+// returns the lock to off. The cost is that capslock never works as a lock
+// key while the extension is enabled, not even on a plain tap.
 //
 // See linux/README.md for installing and for how to avoid the capslock toggle
 // entirely by remapping the key below the compositor.
@@ -44,6 +53,16 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const ACCELERATOR = 'Caps_Lock';
 
+// After capslock is released, wait this long before reading the lock state, so
+// that the keymap has caught up.
+const CHECK_DELAY_MS = 50;
+// After sending our own capslock keystroke, wait this long before checking
+// that it took effect. Accelerator events in this window are our own.
+const VERIFY_DELAY_MS = 250;
+// Give up after this many keystrokes that did not turn the lock off. The next
+// capslock press tries again.
+const MAX_ATTEMPTS = 8;
+
 // Window types worth dragging. Dragging the desktop, panels or docks is not
 // useful, and Mutter would refuse most of it anyway.
 const DRAGGABLE_WINDOW_TYPES = [
@@ -57,10 +76,13 @@ export default class WindowMoveExtension extends Extension {
     enable() {
         this._window = null;
         this._motionId = 0;
-        this._moved = false;
-        // Number of accelerator events still expected from our own synthesized
-        // capslock keystrokes, which arrive through the same binding.
-        this._syntheticPending = 0;
+        this._held = false;
+        this._checkId = 0;
+        this._attempts = 0;
+        // True while our own capslock keystroke may still come back through the
+        // accelerator.
+        this._correcting = false;
+        this._keymap = Clutter.get_default_backend().get_default_seat().get_keymap();
 
         this._action = global.display.grab_accelerator(ACCELERATOR,
             Meta.KeyBindingFlags.TRIGGER_RELEASE | Meta.KeyBindingFlags.IGNORE_AUTOREPEAT);
@@ -78,17 +100,13 @@ export default class WindowMoveExtension extends Extension {
             (display, action) => {
                 if (action !== this._action)
                     return;
-                if (this._consumeSynthetic())
-                    return;
-                this._beginDrag();
+                this._onPress();
             });
         this._deactivatedId = global.display.connect('accelerator-deactivated',
             (display, action) => {
                 if (action !== this._action)
                     return;
-                if (this._consumeSynthetic())
-                    return;
-                this._endDrag();
+                this._onRelease();
             });
 
         if (GLib.getenv('WINDOWMOVE_SELFTEST') === '1') {
@@ -100,6 +118,9 @@ export default class WindowMoveExtension extends Extension {
 
     disable() {
         this._endDrag();
+        this._cancelCheck();
+        this._held = false;
+        this._correcting = false;
         if (this._activatedId)
             global.display.disconnect(this._activatedId);
         if (this._deactivatedId)
@@ -112,11 +133,60 @@ export default class WindowMoveExtension extends Extension {
         this._virtualKeyboard = null;
     }
 
-    _consumeSynthetic() {
-        if (this._syntheticPending === 0)
-            return false;
-        this._syntheticPending--;
-        return true;
+    _onPress() {
+        if (this._correcting || this._held)
+            return;
+        this._held = true;
+        this._cancelCheck();
+        this._beginDrag();
+    }
+
+    // Capslock was released: end the drag, if any, and put the lock back.
+    _onRelease() {
+        if (this._correcting)
+            return;
+        this._held = false;
+        this._endDrag();
+        this._attempts = 0;
+        this._scheduleCheck(CHECK_DELAY_MS);
+    }
+
+    _scheduleCheck(delay) {
+        this._cancelCheck();
+        this._checkId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
+            this._checkId = 0;
+            this._checkCapsLock();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _cancelCheck() {
+        if (this._checkId) {
+            GLib.source_remove(this._checkId);
+            this._checkId = 0;
+        }
+    }
+
+    // Turn the capslock lock off if it is on, and come back to verify. This
+    // waits for the key to be up: Mutter ignores a press of a key that is
+    // already held down.
+    _checkCapsLock() {
+        this._correcting = false;
+        if (this._held)
+            return; // Checked again when capslock is released.
+        if (!this._keymap.get_caps_lock_state()) {
+            this._attempts = 0;
+            return;
+        }
+        if (this._attempts >= MAX_ATTEMPTS) {
+            console.warn('WindowMove: could not turn capslock off, trying again at the next press');
+            this._attempts = 0;
+            return;
+        }
+        this._attempts++;
+        this._correcting = true;
+        this._sendCapsLock();
+        this._scheduleCheck(VERIFY_DELAY_MS);
     }
 
     // Top level window under the given position, topmost first. The Windows
@@ -145,9 +215,9 @@ export default class WindowMoveExtension extends Extension {
         return null;
     }
 
-    // Capslock was pressed: (try to) start a new drag on the window under the
-    // cursor, and bring it to the front. Raising is optional but I find it
-    // useful, same as in the other two ports.
+    // Start a new drag on the window under the cursor, if there is one, and
+    // bring it to the front. Raising is optional but I find it useful, same as
+    // in the other two ports.
     _beginDrag() {
         if (this._window)
             return;
@@ -161,7 +231,6 @@ export default class WindowMoveExtension extends Extension {
             return;
 
         this._window = window;
-        this._moved = false;
         this._anchor(x, y);
         window.raise();
 
@@ -193,34 +262,23 @@ export default class WindowMoveExtension extends Extension {
             return;
         }
 
-        this._moved = true;
         this._window.move_frame(true,
             this._startFrame[0] + (x - this._startPointer[0]),
             this._startFrame[1] + (y - this._startPointer[1]));
     }
 
-    // Capslock was released: end the drag.
     _endDrag() {
         if (this._motionId) {
             this._cursorTracker.disconnect(this._motionId);
             this._motionId = 0;
         }
         this._window = null;
-        if (this._moved) {
-            // Capslock was pressed and released, and the mouse was moved, so
-            // the window drag function was used. In this case we want to undo
-            // capslock state being toggled.
-            this._moved = false;
-            this._undoCapsLockToggle();
-        }
     }
 
-    _undoCapsLockToggle() {
+    _sendCapsLock() {
         const seat = Clutter.get_default_backend().get_default_seat();
         this._virtualKeyboard ??=
             seat.create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
-        // Both events come back through our own accelerator; skip them.
-        this._syntheticPending = 2;
         const time = GLib.get_monotonic_time();
         this._virtualKeyboard.notify_keyval(time, Clutter.KEY_Caps_Lock, Clutter.KeyState.PRESSED);
         this._virtualKeyboard.notify_keyval(time, Clutter.KEY_Caps_Lock, Clutter.KeyState.RELEASED);
